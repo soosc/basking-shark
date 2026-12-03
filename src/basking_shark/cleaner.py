@@ -1,49 +1,64 @@
-"""One pass over one repo: find local branches whose PR is merged and, once the
-delay since the merge has passed, delete the worktree, local branch and remote
-branch.
+"""One repo: find local branches whose latest PR is merged and, for each kind of
+thing asked for (worktree, local branch, remote branch), delete it once its
+delay since the merge has passed.
 
-Skips, and leaves for a person to look at:
-- branches with commits that never made it into the merged PR
-- worktrees with uncommitted or untracked files
+Skips, and reports for a person to look at:
+- worktrees and local branches with commits that never made it into the PR
+- worktrees with uncommitted or untracked files (ignored files don't count)
 - locked worktrees (an agent is probably using them)
 - worktrees bind-mounted by a docker container that isn't part of a compose
   project (compose projects are taken down first, otherwise they keep running
   against an empty directory)
-- remote branches that have moved since the merge (the local side is still cleaned)
+- local branches still checked out in a worktree
+- remote branches that moved after the merge
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 
-from .config import RepoConfig, format_duration
+from .duration import format_duration
 
-CLEANED = "cleaned"
-WOULD_CLEAN = "would clean"
+DELETED = "deleted"
+WOULD_DELETE = "would delete"
 WAITING = "waiting"
 SKIP = "skip"
-WARNING = "warning"
+
+WORKTREE = "worktree"
+LOCAL = "local branch"
+REMOTE = "remote branch"
+
+
+@dataclass(frozen=True)
+class Policy:
+    """How long after the merge to delete each kind; None leaves that kind alone."""
+
+    worktree: timedelta | None = None
+    local: timedelta | None = None
+    remote: timedelta | None = None
 
 
 @dataclass(frozen=True)
 class Outcome:
-    branch: str
     status: str
+    kind: str
+    branch: str
     detail: str = ""
 
 
 class RepoError(Exception):
-    """The repo can't be checked at all (missing, not git, gh can't read it)."""
+    """The repo can't be checked (missing, not git, gh can't read it)."""
 
 
 class NoRemote(Exception):
-    """The repo has no remote, so it has no PRs to wait for."""
+    """The repo has no remote, so it has no PRs."""
 
 
 def _run(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
@@ -53,6 +68,9 @@ def _run(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
 def _out(args: list[str], cwd: Path) -> str | None:
     p = _run(args, cwd)
     return p.stdout.strip() if p.returncode == 0 else None
+
+
+# --- git and GitHub lookups ---------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -86,16 +104,62 @@ class MergedPR:
     merged_at: datetime
 
 
-def merged_pr(repo: Path, branch: str) -> MergedPR | None:
-    """The branch's latest PR, if it was merged. gh picks the most recent PR
-    for a head branch, so a branch reused for a newer, open PR isn't touched."""
-    out = _out(["gh", "pr", "view", branch, "--json", "number,state,headRefOid,mergedAt"], repo)
-    if not out:
-        return None
-    pr = json.loads(out)
-    if pr.get("state") != "MERGED" or not pr.get("mergedAt"):
-        return None
-    return MergedPR(pr["number"], pr["headRefOid"], datetime.fromisoformat(pr["mergedAt"]))
+_GITHUB_URL = re.compile(
+    r"^(?:https?://(?:[^@/]+@)?|ssh://(?:[^@/]+@)?|[^@/:]+@)github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$"
+)
+_BATCH = 50  # branches per GraphQL query
+
+
+def github_repo(repo: Path) -> tuple[str, str]:
+    """owner and name of the repo's GitHub remote: origin, else the first remote.
+    Reads the configured URL, not one rewritten by url.*.insteadOf."""
+    remotes = (_out(["git", "remote"], repo) or "").split()
+    if not remotes:
+        raise NoRemote(f"{repo} has no remote")
+    remote = "origin" if "origin" in remotes else remotes[0]
+    url = _out(["git", "config", f"remote.{remote}.url"], repo) or ""
+    m = _GITHUB_URL.match(url)
+    if not m:
+        raise RepoError(f"remote {remote} isn't on GitHub ({url})")
+    return m.group(1), m.group(2)
+
+
+def latest_prs(repo: Path, owner: str, name: str, branches: list[str]) -> tuple[str, dict[str, MergedPR]]:
+    """The default branch, and for each branch whose latest PR was merged, that
+    PR. Only the latest PR for a head branch counts, so a branch reused for a
+    newer, open PR isn't touched. One gh call per 50 branches."""
+    default = ""
+    merged: dict[str, MergedPR] = {}
+    for start in range(0, len(branches), _BATCH):
+        chunk = branches[start:start + _BATCH]
+        decls = "".join(f", $b{i}: String!" for i in range(len(chunk)))
+        fields = " ".join(
+            f"b{i}: pullRequests(headRefName: $b{i}, first: 1, orderBy: {{field: CREATED_AT, direction: DESC}})"
+            " { nodes { number state headRefOid mergedAt } }"
+            for i in range(len(chunk))
+        )
+        query = (
+            f"query($owner: String!, $name: String!{decls}) "
+            f"{{ repository(owner: $owner, name: $name) {{ defaultBranchRef {{ name }} {fields} }} }}"
+        )
+        # -f, not -F: -F would turn a branch named "123" or "true" into a number or boolean.
+        args = ["gh", "api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}"]
+        for i, br in enumerate(chunk):
+            args += ["-f", f"b{i}={br}"]
+        p = _run(args, repo)
+        if p.returncode != 0:
+            err = (p.stderr.strip().splitlines() or ["no output"])[0]
+            raise RepoError(f"gh couldn't read {owner}/{name}: {err}")
+        data = (json.loads(p.stdout).get("data") or {}).get("repository")
+        if not data:
+            raise RepoError(f"gh couldn't read {owner}/{name}")
+        default = default or ((data.get("defaultBranchRef") or {}).get("name") or "")
+        for i, br in enumerate(chunk):
+            nodes = (data.get(f"b{i}") or {}).get("nodes") or []
+            pr = nodes[0] if nodes else None
+            if pr and pr.get("state") == "MERGED" and pr.get("mergedAt"):
+                merged[br] = MergedPR(pr["number"], pr["headRefOid"], datetime.fromisoformat(pr["mergedAt"]))
+    return default, merged
 
 
 def containers_using(path: Path) -> tuple[set[str], set[str]]:
@@ -125,102 +189,154 @@ def containers_using(path: Path) -> tuple[set[str], set[str]]:
     return projects, loose
 
 
-def clean_repo(cfg: RepoConfig, now: datetime, dry_run: bool = False) -> list[Outcome]:
-    repo = cfg.path
+# --- the clean-up ---------------------------------------------------------------
+
+
+def clean_repo(repo: Path, policy: Policy, now: datetime, dry_run: bool = False) -> list[Outcome]:
     if not repo.is_dir():
         raise RepoError(f"{repo} doesn't exist")
     if _out(["git", "rev-parse", "--git-dir"], repo) is None:
         raise RepoError(f"{repo} isn't a git repository")
-    if not _out(["git", "remote"], repo):
-        raise NoRemote(f"{repo} has no remote")
-    default = _out(["gh", "repo", "view", "--json", "defaultBranchRef", "-q", ".defaultBranchRef.name"], repo)
-    if not default:
-        raise RepoError(f"gh couldn't read {repo} (signed in? GitHub remote?)")
+    owner, name = github_repo(repo)
 
     trees = list_worktrees(repo)
     main_wt = trees[0].path
     current = _out(["git", "branch", "--show-current"], main_wt) or ""
-
-    fetch_warning = None
-    if _run(["git", "fetch", "--prune", "--quiet"], main_wt).returncode != 0:
-        fetch_warning = Outcome("", WARNING, "fetch failed; using local state")
-
     branches = (_out(["git", "for-each-ref", "--format=%(refname:short)", "refs/heads"], main_wt) or "").splitlines()
-    outcomes = [fetch_warning] if fetch_warning else []
-    for br in branches:
-        if br in (default, current):
-            continue
-        pr = merged_pr(main_wt, br)
-        if pr is None:
-            continue
-        outcome = _clean_branch(cfg, main_wt, trees, br, pr, now, dry_run)
-        if outcome:
-            outcomes.append(outcome)
+
+    # Decide locally whether there's anything to ask GitHub about: most repos
+    # have nothing but their default branch most of the time.
+    candidates = [b for b in branches if b != current and b not in _likely_defaults(main_wt)]
+    if not candidates:
+        return []
+
+    default, merged = latest_prs(main_wt, owner, name, candidates)
+    cleaner = _Cleaner(main_wt, trees, policy, now, dry_run)
+    outcomes: list[Outcome] = []
+    for br in candidates:
+        pr = merged.get(br)
+        if br != default and pr is not None:
+            outcomes += cleaner.clean_branch(br, pr)
 
     if not dry_run:
         _run(["git", "worktree", "prune"], main_wt)
     return outcomes
 
 
-def _clean_branch(
-    cfg: RepoConfig,
-    main_wt: Path,
-    trees: list[Worktree],
-    br: str,
-    pr: MergedPR,
-    now: datetime,
-    dry_run: bool,
-) -> Outcome | None:
-    due = pr.merged_at + cfg.delay
-    if now < due:
-        return Outcome(br, WAITING, f"PR #{pr.number} merged {format_duration(now - pr.merged_at)} ago; cleans in {format_duration(due - now)}")
+def _likely_defaults(repo: Path) -> set[str]:
+    head = _out(["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"], repo)
+    return {head.split("/", 1)[1]} if head and "/" in head else {"master", "main"}
 
-    tip = _out(["git", "rev-parse", f"refs/heads/{br}"], main_wt)
-    if tip != pr.head_oid and _run(["git", "merge-base", "--is-ancestor", tip or "", pr.head_oid], main_wt).returncode != 0:
-        return Outcome(br, SKIP, f"has commits that aren't in merged PR #{pr.number}")
 
-    wt = next((t for t in trees if t.branch == br), None)
-    if wt and wt.path == main_wt:
-        return None
-    stopped: list[str] = []
-    if wt:
+@dataclass
+class _Cleaner:
+    main_wt: Path
+    trees: list[Worktree]
+    policy: Policy
+    now: datetime
+    dry_run: bool
+    _remote_heads: dict[str, dict[str, str]] = field(default_factory=dict)
+
+    def remote_heads(self, remote: str) -> dict[str, str]:
+        """branch -> sha on the remote, one ls-remote per remote."""
+        if remote not in self._remote_heads:
+            out = _out(["git", "ls-remote", "--heads", remote], self.main_wt) or ""
+            heads = {}
+            for line in out.splitlines():
+                sha, _, ref = line.partition("\t")
+                heads[ref.removeprefix("refs/heads/")] = sha
+            self._remote_heads[remote] = heads
+        return self._remote_heads[remote]
+
+    def clean_branch(self, br: str, pr: MergedPR) -> list[Outcome]:
+        age = self.now - pr.merged_at
+        done = WOULD_DELETE if self.dry_run else DELETED
+        merged_note = f"PR #{pr.number} merged {format_duration(age)} ago"
+        out: list[Outcome] = []
+
+        def due(delay: timedelta | None, kind: str) -> bool:
+            if delay is None:
+                return False
+            if age >= delay:
+                return True
+            out.append(Outcome(WAITING, kind, br, f"{merged_note}; due in {format_duration(delay - age)}"))
+            return False
+
+        wt = next((t for t in self.trees if t.branch == br and t.path != self.main_wt), None)
+        checked_out = wt is not None
+        local_work = self._unmerged_commits(br, pr)
+
+        # Worktree first: a local branch can't be deleted while it's checked out.
+        if wt and due(self.policy.worktree, WORKTREE):
+            reason = local_work or self._worktree_blocker(wt)
+            stopped = None if reason else self._stop_compose(wt)
+            if reason:
+                out.append(Outcome(SKIP, WORKTREE, br, f"{reason}; {wt.path}"))
+            elif stopped is None:
+                out.append(Outcome(SKIP, WORKTREE, br, f"docker compose down failed; {wt.path}"))
+            elif not self.dry_run and _run(["git", "worktree", "remove", "--force", str(wt.path)], self.main_wt).returncode:
+                out.append(Outcome(SKIP, WORKTREE, br, f"git worktree remove failed; {wt.path}"))
+            else:
+                note = f"; stopped docker: {', '.join(stopped)}" if stopped else ""
+                out.append(Outcome(done, WORKTREE, br, f"{wt.path}; {merged_note}{note}"))
+                checked_out = False
+
+        if due(self.policy.local, LOCAL):
+            if local_work:
+                out.append(Outcome(SKIP, LOCAL, br, local_work))
+            elif checked_out:
+                out.append(Outcome(SKIP, LOCAL, br, f"still checked out in {wt.path}"))
+            elif not self.dry_run and _run(["git", "branch", "-D", "-q", br], self.main_wt).returncode:
+                out.append(Outcome(SKIP, LOCAL, br, "git branch -D failed"))
+            else:
+                out.append(Outcome(done, LOCAL, br, merged_note))
+
+        if self.policy.remote is not None:
+            remote = _out(["git", "config", f"branch.{br}.remote"], self.main_wt) or "origin"
+            merge_ref = _out(["git", "config", f"branch.{br}.merge"], self.main_wt) or ""
+            rbr = merge_ref.removeprefix("refs/heads/") or br
+            rsha = self.remote_heads(remote).get(rbr)
+            if rsha and due(self.policy.remote, REMOTE):
+                if rsha != pr.head_oid:
+                    out.append(Outcome(SKIP, REMOTE, br, f"{remote}/{rbr} has commits pushed after the merge"))
+                elif not self.dry_run and _run(["git", "push", "--quiet", remote, "--delete", rbr], self.main_wt).returncode:
+                    out.append(Outcome(SKIP, REMOTE, br, f"git push --delete {remote} {rbr} failed"))
+                else:
+                    out.append(Outcome(done, REMOTE, br, f"{remote}/{rbr}; {merged_note}"))
+        return out
+
+    def _unmerged_commits(self, br: str, pr: MergedPR) -> str:
+        """A reason to keep the local side, if the branch has commits the PR didn't merge."""
+        tip = _out(["git", "rev-parse", f"refs/heads/{br}"], self.main_wt)
+        if tip == pr.head_oid:
+            return ""
+        if _run(["git", "cat-file", "-e", f"{pr.head_oid}^{{commit}}"], self.main_wt).returncode:
+            # Someone else added commits before the merge; GitHub keeps them under the PR's ref.
+            remote = _out(["git", "config", f"branch.{br}.remote"], self.main_wt) or "origin"
+            _run(["git", "fetch", "--quiet", remote, f"refs/pull/{pr.number}/head"], self.main_wt)
+        if tip and _run(["git", "merge-base", "--is-ancestor", tip, pr.head_oid], self.main_wt).returncode == 0:
+            return ""
+        return f"has commits that aren't in merged PR #{pr.number}"
+
+    def _worktree_blocker(self, wt: Worktree) -> str:
         if wt.locked:
-            return Outcome(br, SKIP, f"worktree is locked, probably in use: {wt.path}")
-        if wt.path.is_dir():
-            status = _out(["git", "status", "--porcelain"], wt.path)
-            if status is None or status:
-                return Outcome(br, SKIP, f"uncommitted changes in {wt.path}")
-            projects, loose = containers_using(wt.path)
-            if loose:
-                return Outcome(br, SKIP, f"docker container {', '.join(sorted(loose))} mounts {wt.path}; remove it first")
-            for proj in sorted(projects):
-                if not dry_run and _run(["docker", "compose", "-p", proj, "down"], main_wt).returncode != 0:
-                    return Outcome(br, SKIP, f"docker compose -p {proj} down failed")
-                stopped.append(proj)
-        # --force: status is clean, so this only gets past ignored files (.env, node_modules, ...).
-        if not dry_run and _run(["git", "worktree", "remove", "--force", str(wt.path)], main_wt).returncode != 0:
-            return Outcome(br, SKIP, f"couldn't remove {wt.path}")
+            return "worktree is locked, probably in use"
+        if not wt.path.is_dir():
+            return ""
+        status = _out(["git", "status", "--porcelain"], wt.path)
+        if status is None or status:
+            return "uncommitted changes"
+        _, loose = containers_using(wt.path)
+        if loose:
+            return f"docker container {', '.join(sorted(loose))} mounts it; remove that first"
+        return ""
 
-    remote = _out(["git", "config", f"branch.{br}.remote"], main_wt) or "origin"
-    merge_ref = _out(["git", "config", f"branch.{br}.merge"], main_wt) or ""
-    rbr = merge_ref.removeprefix("refs/heads/") or br
-
-    if not dry_run and _run(["git", "branch", "-D", "-q", br], main_wt).returncode != 0:
-        return Outcome(br, SKIP, "couldn't delete the local branch")
-
-    notes = [f"PR #{pr.number}"]
-    if wt:
-        notes.append(f"worktree {wt.path}")
-    ls = _out(["git", "ls-remote", remote, f"refs/heads/{rbr}"], main_wt)
-    rsha = ls.split()[0] if ls else ""
-    if rsha == pr.head_oid:
-        if dry_run or _run(["git", "push", "--quiet", remote, "--delete", rbr], main_wt).returncode == 0:
-            notes.append(f"{remote}/{rbr}")
-        else:
-            notes.append(f"couldn't delete {remote}/{rbr}")
-    elif rsha:
-        notes.append(f"{remote}/{rbr} has new commits; left it")
-    if stopped:
-        notes.append(f"stopped docker: {', '.join(stopped)}")
-    return Outcome(br, WOULD_CLEAN if dry_run else CLEANED, "; ".join(notes))
-
+    def _stop_compose(self, wt: Worktree) -> list[str] | None:
+        """Take down compose projects that mount the worktree. None if one fails."""
+        if not wt.path.is_dir():
+            return []
+        projects, _ = containers_using(wt.path)
+        for proj in sorted(projects):
+            if not self.dry_run and _run(["docker", "compose", "-p", proj, "down"], self.main_wt).returncode:
+                return None
+        return sorted(projects)

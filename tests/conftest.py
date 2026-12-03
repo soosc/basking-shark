@@ -15,13 +15,15 @@ FAKE_GH = r"""#!/usr/bin/env python3
 import json, os, sys
 args = sys.argv[1:]
 prs = json.load(open(os.environ["FAKE_GH_PRS"]))
-if args[:2] == ["repo", "view"]:
-    print("master"); sys.exit(0)
-if args[:2] == ["pr", "view"]:
-    pr = prs.get(args[2])
-    if pr is None:
-        print("no pull requests found", file=sys.stderr); sys.exit(1)
-    print(json.dumps(pr)); sys.exit(0)
+open(os.environ["FAKE_GH_PRS"] + ".calls", "a").write(" ".join(args[:2]) + "\n")
+if args[:2] == ["api", "graphql"]:
+    fields = dict(a.split("=", 1) for a in args[3::2])
+    repo = {"defaultBranchRef": {"name": "master"}}
+    for key, branch in fields.items():
+        if key.startswith("b") and key[1:].isdigit():
+            pr = prs.get(branch)
+            repo[key] = {"nodes": [pr] if pr else []}
+    print(json.dumps({"data": {"repository": repo}})); sys.exit(0)
 print("fake gh: unexpected " + " ".join(args), file=sys.stderr); sys.exit(2)
 """
 
@@ -64,7 +66,9 @@ class Sandbox:
         git("init", "-q", "-b", "master", str(self.repo), cwd=root)
         for k, v in (("user.name", "Test"), ("user.email", "test@example.com"), ("commit.gpgsign", "false")):
             git("config", k, v, cwd=self.repo)
-        git("remote", "add", "origin", str(self.origin), cwd=self.repo)
+        # A GitHub-looking URL (that's what basking-shark reads) that git rewrites to the bare repo.
+        git("remote", "add", "origin", "https://github.com/test/repo.git", cwd=self.repo)
+        git("config", f"url.{self.origin}.insteadOf", "https://github.com/test/repo.git", cwd=self.repo)
         self.commit(self.repo, "README", "hello")
         git("push", "-q", "-u", "origin", "master", cwd=self.repo)
 
@@ -98,6 +102,10 @@ class Sandbox:
         oid = oid or git("rev-parse", f"refs/heads/{branch}", cwd=self.repo)
         self.prs[branch] = {"number": number, "state": "MERGED", "headRefOid": oid, "mergedAt": merged_at}
         self.save()
+
+    def gh_calls(self) -> int:
+        calls = self.root / "prs.json.calls"
+        return len(calls.read_text().splitlines()) if calls.exists() else 0
 
     def local_branches(self) -> set[str]:
         return set(git("for-each-ref", "--format=%(refname:short)", "refs/heads", cwd=self.repo).split())
