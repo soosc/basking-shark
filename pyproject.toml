@@ -1,0 +1,22 @@
+[project]
+name = "basking-shark"
+version = "0.1.0"
+description = "Watches git repos and, a set time after a branch's PR is merged, deletes its worktree, local branch and remote branch"
+readme = "README.md"
+authors = [
+    { name = "Andrew Bartel", email = "andrew@soosc.net" }
+]
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+basking-shark = "basking_shark.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0",
+]
