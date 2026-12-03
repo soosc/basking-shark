@@ -49,7 +49,7 @@ def test_needs_at_least_one_kind(sandbox, capsys):
     with pytest.raises(SystemExit) as e:
         main([str(sandbox.repo)])
     assert e.value.code == 2
-    assert "say what to delete" in capsys.readouterr().err
+    assert "say what to do" in capsys.readouterr().err
 
 
 def test_bad_age(sandbox, capsys):
