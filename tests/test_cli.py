@@ -18,7 +18,7 @@ def config(sandbox, tmp_path, monkeypatch):
     return path
 
 
-def test_run_cleans_only_what_is_due_and_stays_quiet_about_the_rest(sandbox, config, capsys):
+def test_run_cleans_only_what_is_due(sandbox, config, capsys):
     sandbox.branch("old")
     sandbox.merged("old", _iso(timedelta(days=4)), number=1)
     sandbox.branch("new")
@@ -27,7 +27,7 @@ def test_run_cleans_only_what_is_due_and_stays_quiet_about_the_rest(sandbox, con
     assert main(["--config", str(config), "run"]) == 0
 
     out = capsys.readouterr().out
-    assert "repo: cleaned old" in out and "new" not in out
+    assert "repo: cleaned old" in out and "repo: waiting new" in out
     assert sandbox.local_branches() == {"master", "new"}
 
 

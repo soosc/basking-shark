@@ -1,13 +1,12 @@
 # basking-shark
 
-Watches a set of git repos and cleans up after merged pull requests. A configurable
+Checks a set of git repos and cleans up after merged pull requests. A configurable
 time after a branch's PR is merged (one week by default), it deletes the branch's
 worktree, the local branch and the remote branch.
 
-It runs on the machine that has the checkouts, as a launchd agent that sweeps every repo
-on a schedule (hourly by default). It works out merge times from GitHub each time it
-runs, so it keeps no state: changing the delay applies to branches that are already
-waiting.
+Run it by hand from the machine that has the checkouts. Each run checks every repo in the
+config. It looks up merge times on GitHub every time, so it keeps no state: changing the
+delay applies to branches that are already waiting.
 
 ## What it leaves alone
 
@@ -34,7 +33,7 @@ uv tool install --editable .            # puts basking-shark on PATH
 mkdir -p ~/.config/basking-shark
 cp config.example.toml ~/.config/basking-shark/config.toml   # then edit it
 basking-shark status                    # check what it sees
-basking-shark install                   # launchd agent, runs every hour
+basking-shark run                       # clean up what's due
 ```
 
 ## Config
@@ -58,10 +57,8 @@ override a glob above it.
 
 | Command | What it does |
 | --- | --- |
-| `basking-shark status` | Lists every merged branch: when it will be cleaned, or why it would be skipped. Changes nothing. |
-| `basking-shark run` | Cleans every branch whose delay has passed. `--dry-run` to preview, `-v` to list waiting branches too. |
-| `basking-shark install [--every 1h]` | Installs and starts the launchd agent `local.basking-shark`. Logs go to `~/Library/Logs/basking-shark.log`. |
-| `basking-shark uninstall` | Stops and removes the agent. |
+| `basking-shark run` | Cleans every branch whose delay has passed and lists the ones still waiting, with when each is due. |
+| `basking-shark status` | The same as `run --dry-run`: shows what would be cleaned or skipped, and changes nothing. |
 
 `run` and `status` take `--repo PATH` (repeatable) to check only some repos. Only one
 `run` happens at a time; a second one exits straight away.
