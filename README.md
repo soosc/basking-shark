@@ -117,5 +117,8 @@ uv sync
 uv run pytest
 ```
 
-The tests use real git repos with a local bare remote, and fake `gh` and `docker`
-commands on `PATH`.
+The tests use real git repos with a local bare remote, and fake `gh`, `docker` and
+`claude` commands on `PATH`. Dates are set by the tests, so nothing waits on real time.
+
+The Test workflow runs them on every pull request and push to master, on Linux and macOS
+with Python 3.12 and 3.13.
