@@ -1,94 +1,62 @@
-"""basking-shark: delete worktrees and branches a set time after their PR merges."""
+"""basking-shark: delete worktrees and branches a set time after their PR merges.
+
+Pass each kind you want deleted with how long after the merge to wait, e.g.
+  basking-shark ~/Source/nurse-shark --worktrees 1d --local-branches 1d --remote-branches 1d
+Kinds you leave out are never touched. Ages: s, m, h, d, w, combinable (1w2d, 36h).
+"""
 
 from __future__ import annotations
 
 import argparse
-import fcntl
-import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import config as cfgmod
-from .cleaner import NoRemote, RepoError, clean_repo
+from .cleaner import WAITING, NoRemote, Policy, RepoError, clean_repo
+from .duration import parse_duration
 
 
-def _state_dir() -> Path:
-    base = os.environ.get("XDG_STATE_HOME") or "~/.local/state"
-    d = Path(base).expanduser() / "basking-shark"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
-
-
-def _load(args) -> cfgmod.Config:
-    cfg = cfgmod.load(Path(args.config).expanduser())
-    if args.repo:
-        wanted = {Path(r).expanduser().resolve() for r in args.repo}
-        known = {r.path: r for r in cfg.repos}
-        cfg = cfgmod.Config(cfg.delay, [known.get(p) or cfgmod.RepoConfig(p, cfg.delay) for p in sorted(wanted)])
-    return cfg
-
-
-def _sweep(args, dry_run: bool) -> int:
-    cfg = _load(args)
-    if not cfg.repos:
-        print("no repos configured", file=sys.stderr)
-        return 1
-    now = datetime.now(timezone.utc)
-    failed = False
-    for repo in cfg.repos:
-        name = repo.path.name
-        try:
-            outcomes = clean_repo(repo, now, dry_run=dry_run)
-        except NoRemote:
-            print(f"{name}: no remote")
-            continue
-        except RepoError as e:
-            print(f"{name}: error: {e}", flush=True)
-            failed = True
-            continue
-        for o in outcomes:
-            branch = f" {o.branch}" if o.branch else ""
-            print(f"{name}: {o.status}{branch}  ({o.detail})", flush=True)
-        if not outcomes:
-            print(f"{name}: no merged branches")
-    return 1 if failed else 0
-
-
-def cmd_run(args) -> int:
-    lock = open(_state_dir() / "lock", "w")
+def _age(text: str):
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        print("another basking-shark run is in progress", file=sys.stderr)
-        return 0
-    return _sweep(args, dry_run=args.dry_run)
-
-
-def cmd_status(args) -> int:
-    return _sweep(args, dry_run=True)
+        return parse_duration(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="basking-shark", description=__doc__)
-    parser.add_argument("--config", default=str(cfgmod.default_config_path()), help="config file (default: %(default)s)")
-    sub = parser.add_subparsers(dest="command", required=True)
-
-    run = sub.add_parser("run", help="clean up every merged branch whose delay has passed")
-    run.add_argument("--dry-run", action="store_true", help="say what would be cleaned without changing anything")
-    run.add_argument("--repo", action="append", help="only this repo (repeatable)")
-    run.set_defaults(func=cmd_run)
-
-    status = sub.add_parser("status", help="same as run --dry-run: list merged branches and when each will be cleaned")
-    status.add_argument("--repo", action="append", help="only this repo (repeatable)")
-    status.set_defaults(func=cmd_status)
-
+    parser = argparse.ArgumentParser(
+        prog="basking-shark", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("repo", type=Path, help="the repo's main checkout (or any worktree of it)")
+    parser.add_argument("--worktrees", type=_age, metavar="AGE", help="delete worktrees of branches merged at least AGE ago")
+    parser.add_argument("--local-branches", type=_age, metavar="AGE", help="delete local branches merged at least AGE ago")
+    parser.add_argument("--remote-branches", type=_age, metavar="AGE", help="delete remote branches merged at least AGE ago")
+    parser.add_argument("-n", "--dry-run", action="store_true", help="say what would be deleted without changing anything")
+    parser.add_argument("-v", "--verbose", action="store_true", help="also list what's merged but not due yet")
     args = parser.parse_args(argv)
+
+    policy = Policy(worktree=args.worktrees, local=args.local_branches, remote=args.remote_branches)
+    if policy == Policy():
+        parser.error("say what to delete: --worktrees, --local-branches and/or --remote-branches, each with an age")
+
+    repo = args.repo.expanduser().resolve()
+    name = repo.name
     try:
-        return args.func(args)
-    except cfgmod.ConfigError as e:
-        print(f"config: {e}", file=sys.stderr)
-        return 2
+        outcomes = clean_repo(repo, policy, datetime.now(timezone.utc), dry_run=args.dry_run)
+    except NoRemote:
+        if args.verbose:
+            print(f"{name}: no remote, nothing to do")
+        return 0
+    except RepoError as e:
+        print(f"{name}: error: {e}", file=sys.stderr)
+        return 1
+
+    for o in outcomes:
+        if o.status != WAITING or args.verbose:
+            print(f"{name}: {o.status} {o.kind} {o.branch}  ({o.detail})", flush=True)
+    if args.verbose and not outcomes:
+        print(f"{name}: no merged branches")
+    return 0
 
 
 if __name__ == "__main__":

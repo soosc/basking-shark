@@ -1,4 +1,3 @@
-import fcntl
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -10,62 +9,63 @@ def _iso(td: timedelta) -> str:
     return (datetime.now(timezone.utc) - td).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-@pytest.fixture
-def config(sandbox, tmp_path, monkeypatch):
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    path = tmp_path / "config.toml"
-    path.write_text(f'delay = "3d"\nrepos = ["{sandbox.repo}"]\n')
-    return path
-
-
-def test_run_cleans_only_what_is_due(sandbox, config, capsys):
+def test_deletes_what_is_due_and_hides_waiting(sandbox, capsys):
     sandbox.branch("old")
     sandbox.merged("old", _iso(timedelta(days=4)), number=1)
     sandbox.branch("new")
-    sandbox.merged("new", _iso(timedelta(days=1)), number=2)
+    sandbox.merged("new", _iso(timedelta(hours=12)), number=2)
 
-    assert main(["--config", str(config), "run"]) == 0
+    code = main([str(sandbox.repo), "--worktrees", "1d", "--local-branches", "1d", "--remote-branches", "1d"])
 
     out = capsys.readouterr().out
-    assert "repo: cleaned old" in out and "repo: waiting new" in out
+    assert code == 0
+    assert "repo: deleted worktree old" in out
+    assert "repo: deleted local branch old" in out
+    assert "repo: deleted remote branch old" in out
+    assert "new" not in out
     assert sandbox.local_branches() == {"master", "new"}
 
 
-def test_status_lists_waiting_branches_and_changes_nothing(sandbox, config, capsys):
-    sandbox.branch("old")
-    sandbox.merged("old", _iso(timedelta(days=4)))
+def test_verbose_lists_waiting(sandbox, capsys):
     sandbox.branch("new")
-    sandbox.merged("new", _iso(timedelta(days=1)))
+    sandbox.merged("new", _iso(timedelta(hours=12)))
 
-    assert main(["--config", str(config), "status"]) == 0
+    assert main([str(sandbox.repo), "--local-branches", "1d", "-v"]) == 0
 
-    out = capsys.readouterr().out
-    assert "would clean old" in out and "waiting new" in out and "cleans in 1d23h" in out
-    assert sandbox.local_branches() == {"master", "old", "new"}
+    assert "repo: waiting local branch new" in capsys.readouterr().out
 
 
-def test_second_run_backs_off_while_one_is_in_progress(sandbox, config, tmp_path, capsys):
-    lock_path = tmp_path / "state" / "basking-shark" / "lock"
-    lock_path.parent.mkdir(parents=True)
-    with open(lock_path, "w") as held:
-        fcntl.flock(held, fcntl.LOCK_EX)
-        assert main(["--config", str(config), "run"]) == 0
-    assert "in progress" in capsys.readouterr().err
+def test_dry_run(sandbox, capsys):
+    sandbox.branch("old", worktree=False)
+    sandbox.merged("old", _iso(timedelta(days=4)))
+
+    assert main([str(sandbox.repo), "--local-branches", "1d", "--dry-run"]) == 0
+
+    assert "repo: would delete local branch old" in capsys.readouterr().out
+    assert "old" in sandbox.local_branches()
 
 
-def test_bad_config_exits_2(tmp_path, capsys):
-    path = tmp_path / "config.toml"
-    path.write_text('delay = "soon"\n')
-    assert main(["--config", str(path), "run"]) == 2
+def test_needs_at_least_one_kind(sandbox, capsys):
+    with pytest.raises(SystemExit) as e:
+        main([str(sandbox.repo)])
+    assert e.value.code == 2
+    assert "say what to delete" in capsys.readouterr().err
+
+
+def test_bad_age(sandbox, capsys):
+    with pytest.raises(SystemExit) as e:
+        main([str(sandbox.repo), "--worktrees", "soon"])
+    assert e.value.code == 2
     assert "bad duration" in capsys.readouterr().err
 
 
-def test_unreadable_repo_is_reported_and_others_still_run(sandbox, config, tmp_path, capsys):
-    config.write_text(f'repos = ["{tmp_path / "missing"}", "{sandbox.repo}"]\n')
-    sandbox.branch("old")
-    sandbox.merged("old", _iso(timedelta(days=8)))
+def test_unreadable_repo_exits_1(tmp_path, capsys):
+    assert main([str(tmp_path / "missing"), "--worktrees", "1d"]) == 1
+    assert "missing: error" in capsys.readouterr().err
 
-    assert main(["--config", str(config), "run"]) == 1
 
-    out = capsys.readouterr().out
-    assert "missing: error" in out and "cleaned old" in out
+def test_repo_without_remote_is_fine(sandbox, capsys):
+    import subprocess
+
+    subprocess.run(["git", "remote", "remove", "origin"], cwd=sandbox.repo, check=True)
+    assert main([str(sandbox.repo), "--worktrees", "1d"]) == 0
