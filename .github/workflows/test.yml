@@ -1,19 +1,21 @@
-# Runs the test suite on GitHub-hosted runners (this repo is public) for every pull request and every push to master,
-# on Linux and macOS (where basking-shark is used) and on each supported Python. The tests need only git: gh, docker
-# and claude are fakes on PATH, and dates (merge and close times, "now", worktree ages) are set by the tests.
+# Runs the test suite on GitHub-hosted runners for every push to this repo: master and the branches behind pull
+# requests, on Linux and macOS (where basking-shark is used) and on each supported Python. The tests need only git:
+# gh, docker and claude are fakes on PATH, and dates (merge and close times, "now", worktree ages) are set by the tests.
+#
+# This repo is public, so the runners are kept for its own branches. There's no pull_request trigger: only people who
+# can push here start a run, and pull requests from forks get none. A fork's pull request could still add a workflow
+# of its own, so the repo's Actions settings also require approval before any outside contributor's workflow runs.
 name: Test
 
 on:
-  pull_request:
   push:
-    branches: [master]
 
 permissions:
   contents: read
 
 concurrency:
   group: test-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:
   pytest:
