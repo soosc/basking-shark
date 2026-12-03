@@ -24,11 +24,17 @@ done
 | `--worktrees AGE` | Delete the worktree of each branch whose PR merged at least AGE ago. |
 | `--local-branches AGE` | Delete the local branch. A branch still checked out in a worktree is skipped, so give worktrees the same or a shorter age. |
 | `--remote-branches AGE` | Delete the branch on the remote. |
+| `--closed AGE` | For PRs closed without merging at least AGE ago: delete the worktree, local branch and remote branch. See below. |
+| `--stale AGE` | List branches with no PR and no commit for AGE. Never deletes them. |
+| `--review AGE` | Ask Claude about worktrees created at least AGE ago that still have uncommitted changes. Report only. See below. |
+| `--review-model MODEL` | Model for `--review`; defaults to `claude`'s own default. |
 | `-n`, `--dry-run` | Say what would be deleted without changing anything. |
 | `-v`, `--verbose` | Also list what's merged but not due yet, with when it's due. |
 
 AGE is a number and a unit (`s`, `m`, `h`, `d`, `w`), combinable: `1d`, `36h`, `1w2d`,
-`0s` for straight away. At least one of the three kinds is required.
+`0s` for straight away. At least one of the age options is required. The age for merged
+and closed PRs counts from the merge or close; `--stale` counts from the last commit;
+`--review` from when the worktree was added.
 
 Exit status: 0 when the repo was checked (skips included), 1 when it couldn't be (missing,
 not a git repo, `gh` can't read it), 2 for bad arguments. A repo with no remote exits 0
@@ -54,6 +60,41 @@ running against an empty directory.
 A remote branch is deleted only when it still points at the commit that was merged, so
 its deletion never loses work, even when the local side is skipped.
 
+## Closed PRs
+
+`--closed` deletes the work of PRs closed without merging, which usually means abandoned.
+GitHub keeps every PR's commits under `refs/pull/<n>/head` even after the branch is
+deleted, so it only deletes when everything local is in the PR: a branch with commits that
+were never pushed is skipped, and so is a worktree with uncommitted changes. Each deletion
+prints how to get the branch back, e.g. `git fetch origin pull/211/head:my-branch`.
+
+## Branches with no PR
+
+`--stale` only lists them: their commits may exist nowhere else, and with squash merges
+there's no reliable way to tell whether the work landed some other way. Each line says
+when the last commit was, whether the branch is local only, the same as its remote
+branch, or different from it, and whether it has a worktree with uncommitted changes.
+
+## Reviewing old worktrees
+
+A worktree normally does one short task. One that's still there after a week with
+uncommitted changes is usually forgotten, and the code it's based on has moved on.
+`--review` asks Claude what's going on with each one. It sends `claude -p`:
+
+- the uncommitted diff, untracked files (small ones in full), and the branch's own commits
+- how many commits the default branch has gained since the branch started, and which
+  uncommitted files also changed there
+- the branch's PR, if any
+- the Claude Code sessions that worked in the worktree, from `~/.claude/projects`: your
+  messages, Claude's replies and the commands and files it touched (not tool output or
+  thinking), trimmed to the most recent part
+
+Claude answers with what the work was, what the uncommitted changes do, whether they're
+still relevant, and a recommendation: COMMIT, DISCARD or KEEP. Nothing is changed. `claude`
+runs with no tools and `--no-session-persistence`, from a neutral folder, so the review
+can't act on anything and doesn't turn up as history in later reviews. Each review takes
+roughly 10 to 30 seconds.
+
 ## Speed
 
 It asks GitHub once per repo (one GraphQL query covering every local branch), and not at
@@ -65,7 +106,7 @@ repo takes a second or two.
 Needs Python 3.12+, git and an authenticated `gh`.
 
 ```sh
-uv tool install git+ssh://git@github.com/soosc/basking-shark.git
+uv tool install git+https://github.com/soosc/basking-shark.git
 uv tool upgrade basking-shark    # later, for new commits on master
 ```
 

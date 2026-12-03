@@ -1,16 +1,24 @@
-"""One repo: find local branches whose latest PR is merged and, for each kind of
-thing asked for (worktree, local branch, remote branch), delete it once its
-delay since the merge has passed.
+"""One repo: look at each local branch's latest PR and act on what was asked for.
+
+- merged PRs: delete the worktree, local branch and/or remote branch once each
+  kind's delay since the merge has passed
+- PRs closed without merging (opt-in): delete all three once the delay since
+  the close has passed, but only when everything local was pushed to the PR,
+  which GitHub keeps under refs/pull/<n>/head, so the work can be fetched back
+- branches with no PR (opt-in): list those with no commit for a while; never
+  deleted, because their commits may exist nowhere else
+- old worktrees with uncommitted changes (opt-in): ask Claude what the work
+  was and what to do with it; report only
 
 Skips, and reports for a person to look at:
-- worktrees and local branches with commits that never made it into the PR
+- worktrees and local branches with commits that aren't in the PR
 - worktrees with uncommitted or untracked files (ignored files don't count)
 - locked worktrees (an agent is probably using them)
 - worktrees bind-mounted by a docker container that isn't part of a compose
   project (compose projects are taken down first, otherwise they keep running
   against an empty directory)
 - local branches still checked out in a worktree
-- remote branches that moved after the merge
+- remote branches with commits pushed after the PR's last commit
 """
 
 from __future__ import annotations
@@ -21,8 +29,9 @@ import re
 import shutil
 import subprocess
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Callable
 
 from .duration import format_duration
 
@@ -30,19 +39,25 @@ DELETED = "deleted"
 WOULD_DELETE = "would delete"
 WAITING = "waiting"
 SKIP = "skip"
+STALE = "stale"
+REVIEW = "review"
 
 WORKTREE = "worktree"
 LOCAL = "local branch"
 REMOTE = "remote branch"
+BRANCH = "branch"
 
 
 @dataclass(frozen=True)
 class Policy:
-    """How long after the merge to delete each kind; None leaves that kind alone."""
+    """What to act on, each with how long to wait; None leaves it alone."""
 
-    worktree: timedelta | None = None
-    local: timedelta | None = None
-    remote: timedelta | None = None
+    worktree: timedelta | None = None  # merged PRs
+    local: timedelta | None = None  # merged PRs
+    remote: timedelta | None = None  # merged PRs
+    closed: timedelta | None = None  # PRs closed without merging: all three kinds
+    stale: timedelta | None = None  # branches with no PR: list only
+    review: timedelta | None = None  # worktrees with uncommitted changes: ask Claude
 
 
 @dataclass(frozen=True)
@@ -98,10 +113,17 @@ def list_worktrees(repo: Path) -> list[Worktree]:
 
 
 @dataclass(frozen=True)
-class MergedPR:
+class PR:
     number: int
+    state: str  # OPEN, CLOSED or MERGED
     head_oid: str
-    merged_at: datetime
+    title: str = ""
+    merged_at: datetime | None = None
+    closed_at: datetime | None = None
+
+
+def _time(value: str | None) -> datetime | None:
+    return datetime.fromisoformat(value) if value else None
 
 
 _GITHUB_URL = re.compile(
@@ -124,18 +146,18 @@ def github_repo(repo: Path) -> tuple[str, str]:
     return m.group(1), m.group(2)
 
 
-def latest_prs(repo: Path, owner: str, name: str, branches: list[str]) -> tuple[str, dict[str, MergedPR]]:
-    """The default branch, and for each branch whose latest PR was merged, that
-    PR. Only the latest PR for a head branch counts, so a branch reused for a
-    newer, open PR isn't touched. One gh call per 50 branches."""
+def latest_prs(repo: Path, owner: str, name: str, branches: list[str]) -> tuple[str, dict[str, PR]]:
+    """The default branch, and each branch's latest PR (branches without one are
+    left out). Only the latest PR for a head branch counts, so a branch reused
+    for a newer, open PR is treated as open. One gh call per 50 branches."""
     default = ""
-    merged: dict[str, MergedPR] = {}
+    prs: dict[str, PR] = {}
     for start in range(0, len(branches), _BATCH):
         chunk = branches[start:start + _BATCH]
         decls = "".join(f", $b{i}: String!" for i in range(len(chunk)))
         fields = " ".join(
             f"b{i}: pullRequests(headRefName: $b{i}, first: 1, orderBy: {{field: CREATED_AT, direction: DESC}})"
-            " { nodes { number state headRefOid mergedAt } }"
+            " { nodes { number state headRefOid title mergedAt closedAt } }"
             for i in range(len(chunk))
         )
         query = (
@@ -156,10 +178,13 @@ def latest_prs(repo: Path, owner: str, name: str, branches: list[str]) -> tuple[
         default = default or ((data.get("defaultBranchRef") or {}).get("name") or "")
         for i, br in enumerate(chunk):
             nodes = (data.get(f"b{i}") or {}).get("nodes") or []
-            pr = nodes[0] if nodes else None
-            if pr and pr.get("state") == "MERGED" and pr.get("mergedAt"):
-                merged[br] = MergedPR(pr["number"], pr["headRefOid"], datetime.fromisoformat(pr["mergedAt"]))
-    return default, merged
+            if nodes:
+                n = nodes[0]
+                prs[br] = PR(
+                    n["number"], n["state"], n["headRefOid"], n.get("title") or "",
+                    _time(n.get("mergedAt")), _time(n.get("closedAt")),
+                )
+    return default, prs
 
 
 def containers_using(path: Path) -> tuple[set[str], set[str]]:
@@ -189,10 +214,30 @@ def containers_using(path: Path) -> tuple[set[str], set[str]]:
     return projects, loose
 
 
+def worktree_created(wt: Path) -> datetime | None:
+    """When the worktree was added: git writes <gitdir>/commondir once, at `git
+    worktree add`, and never touches it again."""
+    gitdir = _out(["git", "rev-parse", "--absolute-git-dir"], wt)
+    if not gitdir:
+        return None
+    try:
+        return datetime.fromtimestamp((Path(gitdir) / "commondir").stat().st_mtime, timezone.utc)
+    except OSError:
+        return None
+
+
 # --- the clean-up ---------------------------------------------------------------
 
+Reviewer = Callable[..., str]
 
-def clean_repo(repo: Path, policy: Policy, now: datetime, dry_run: bool = False) -> list[Outcome]:
+
+def clean_repo(
+    repo: Path,
+    policy: Policy,
+    now: datetime,
+    dry_run: bool = False,
+    reviewer: Reviewer | None = None,
+) -> list[Outcome]:
     if not repo.is_dir():
         raise RepoError(f"{repo} doesn't exist")
     if _out(["git", "rev-parse", "--git-dir"], repo) is None:
@@ -210,13 +255,26 @@ def clean_repo(repo: Path, policy: Policy, now: datetime, dry_run: bool = False)
     if not candidates:
         return []
 
-    default, merged = latest_prs(main_wt, owner, name, candidates)
+    default, prs = latest_prs(main_wt, owner, name, candidates)
     cleaner = _Cleaner(main_wt, trees, policy, now, dry_run)
     outcomes: list[Outcome] = []
     for br in candidates:
-        pr = merged.get(br)
-        if br != default and pr is not None:
-            outcomes += cleaner.clean_branch(br, pr)
+        if br == default:
+            continue
+        pr = prs.get(br)
+        if pr and pr.state == "MERGED" and pr.merged_at:
+            merged = Policy(worktree=policy.worktree, local=policy.local, remote=policy.remote)
+            outcomes += cleaner.clean_branch(br, pr, merged, pr.merged_at, "merged")
+        elif pr and pr.state == "CLOSED" and pr.closed_at and policy.closed is not None:
+            closed = Policy(worktree=policy.closed, local=policy.closed, remote=policy.closed)
+            outcomes += cleaner.clean_branch(br, pr, closed, pr.closed_at, "closed without merging")
+        elif pr is None and policy.stale is not None:
+            outcomes += cleaner.stale(br)
+
+    if policy.review is not None:
+        if reviewer is None:
+            from .review import review_worktree as reviewer
+        outcomes += cleaner.review(default, prs, reviewer)
 
     if not dry_run:
         _run(["git", "worktree", "prune"], main_wt)
@@ -236,6 +294,7 @@ class _Cleaner:
     now: datetime
     dry_run: bool
     _remote_heads: dict[str, dict[str, str]] = field(default_factory=dict)
+    _removed: set[Path] = field(default_factory=set)
 
     def remote_heads(self, remote: str) -> dict[str, str]:
         """branch -> sha on the remote, one ls-remote per remote."""
@@ -248,10 +307,21 @@ class _Cleaner:
             self._remote_heads[remote] = heads
         return self._remote_heads[remote]
 
-    def clean_branch(self, br: str, pr: MergedPR) -> list[Outcome]:
-        age = self.now - pr.merged_at
+    def _remote_of(self, br: str) -> tuple[str, str]:
+        remote = _out(["git", "config", f"branch.{br}.remote"], self.main_wt) or "origin"
+        merge_ref = _out(["git", "config", f"branch.{br}.merge"], self.main_wt) or ""
+        return remote, merge_ref.removeprefix("refs/heads/") or br
+
+    def _worktree_of(self, br: str) -> Worktree | None:
+        return next((t for t in self.trees if t.branch == br and t.path != self.main_wt), None)
+
+    def clean_branch(self, br: str, pr: PR, delays: Policy, ended_at: datetime, how: str) -> list[Outcome]:
+        age = self.now - ended_at
         done = WOULD_DELETE if self.dry_run else DELETED
-        merged_note = f"PR #{pr.number} merged {format_duration(age)} ago"
+        note = f"PR #{pr.number} {how} {format_duration(age)} ago"
+        remote, rbr = self._remote_of(br)
+        if pr.state == "CLOSED":
+            note += f"; to get it back: git fetch {remote} pull/{pr.number}/head:{br}"
         out: list[Outcome] = []
 
         def due(delay: timedelta | None, kind: str) -> bool:
@@ -259,15 +329,15 @@ class _Cleaner:
                 return False
             if age >= delay:
                 return True
-            out.append(Outcome(WAITING, kind, br, f"{merged_note}; due in {format_duration(delay - age)}"))
+            out.append(Outcome(WAITING, kind, br, f"PR #{pr.number} {how} {format_duration(age)} ago; due in {format_duration(delay - age)}"))
             return False
 
-        wt = next((t for t in self.trees if t.branch == br and t.path != self.main_wt), None)
+        wt = self._worktree_of(br)
         checked_out = wt is not None
-        local_work = self._unmerged_commits(br, pr)
+        local_work = self._unpushed_commits(br, pr)
 
         # Worktree first: a local branch can't be deleted while it's checked out.
-        if wt and due(self.policy.worktree, WORKTREE):
+        if wt and due(delays.worktree, WORKTREE):
             reason = local_work or self._worktree_blocker(wt)
             stopped = None if reason else self._stop_compose(wt)
             if reason:
@@ -277,11 +347,12 @@ class _Cleaner:
             elif not self.dry_run and _run(["git", "worktree", "remove", "--force", str(wt.path)], self.main_wt).returncode:
                 out.append(Outcome(SKIP, WORKTREE, br, f"git worktree remove failed; {wt.path}"))
             else:
-                note = f"; stopped docker: {', '.join(stopped)}" if stopped else ""
-                out.append(Outcome(done, WORKTREE, br, f"{wt.path}; {merged_note}{note}"))
+                extra = f"; stopped docker: {', '.join(stopped)}" if stopped else ""
+                out.append(Outcome(done, WORKTREE, br, f"{wt.path}; {note}{extra}"))
+                self._removed.add(wt.path)
                 checked_out = False
 
-        if due(self.policy.local, LOCAL):
+        if due(delays.local, LOCAL):
             if local_work:
                 out.append(Outcome(SKIP, LOCAL, br, local_work))
             elif checked_out:
@@ -289,34 +360,82 @@ class _Cleaner:
             elif not self.dry_run and _run(["git", "branch", "-D", "-q", br], self.main_wt).returncode:
                 out.append(Outcome(SKIP, LOCAL, br, "git branch -D failed"))
             else:
-                out.append(Outcome(done, LOCAL, br, merged_note))
+                out.append(Outcome(done, LOCAL, br, note))
 
-        if self.policy.remote is not None:
-            remote = _out(["git", "config", f"branch.{br}.remote"], self.main_wt) or "origin"
-            merge_ref = _out(["git", "config", f"branch.{br}.merge"], self.main_wt) or ""
-            rbr = merge_ref.removeprefix("refs/heads/") or br
+        if delays.remote is not None:
             rsha = self.remote_heads(remote).get(rbr)
-            if rsha and due(self.policy.remote, REMOTE):
+            if rsha and due(delays.remote, REMOTE):
                 if rsha != pr.head_oid:
-                    out.append(Outcome(SKIP, REMOTE, br, f"{remote}/{rbr} has commits pushed after the merge"))
+                    out.append(Outcome(SKIP, REMOTE, br, f"{remote}/{rbr} has commits pushed after PR #{pr.number}'s last commit"))
                 elif not self.dry_run and _run(["git", "push", "--quiet", remote, "--delete", rbr], self.main_wt).returncode:
                     out.append(Outcome(SKIP, REMOTE, br, f"git push --delete {remote} {rbr} failed"))
                 else:
-                    out.append(Outcome(done, REMOTE, br, f"{remote}/{rbr}; {merged_note}"))
+                    out.append(Outcome(done, REMOTE, br, f"{remote}/{rbr}; {note}"))
         return out
 
-    def _unmerged_commits(self, br: str, pr: MergedPR) -> str:
-        """A reason to keep the local side, if the branch has commits the PR didn't merge."""
+    def stale(self, br: str) -> list[Outcome]:
+        """A branch with no PR, listed if it hasn't had a commit for policy.stale."""
+        ts = _out(["git", "log", "-1", "--format=%ct", f"refs/heads/{br}"], self.main_wt)
+        if not ts:
+            return []
+        idle = self.now - datetime.fromtimestamp(int(ts), timezone.utc)
+        if idle < self.policy.stale:
+            return []
+        remote, rbr = self._remote_of(br)
+        rsha = self.remote_heads(remote).get(rbr)
+        tip = _out(["git", "rev-parse", f"refs/heads/{br}"], self.main_wt)
+        if not rsha:
+            where = "local only"
+        elif rsha == tip:
+            where = f"same as {remote}/{rbr}"
+        else:
+            where = f"differs from {remote}/{rbr}"
+        parts = [f"no PR; last commit {format_duration(idle)} ago", where]
+        wt = self._worktree_of(br)
+        if wt:
+            dirty = _out(["git", "status", "--porcelain"], wt.path) if wt.path.is_dir() else ""
+            parts.append(f"worktree {wt.path}" + (" with uncommitted changes" if dirty else ""))
+        return [Outcome(STALE, BRANCH, br, "; ".join(parts))]
+
+    def review(self, default: str, prs: dict[str, PR], reviewer: Reviewer) -> list[Outcome]:
+        """Worktrees older than policy.review that still have uncommitted changes."""
+        out = []
+        for wt in self.trees[1:]:
+            if wt.path in self._removed or not wt.path.is_dir():
+                continue
+            status = _out(["git", "status", "--porcelain"], wt.path)
+            if not status:
+                continue
+            created = worktree_created(wt.path)
+            if created is None or self.now - created < self.policy.review:
+                continue
+            branch = wt.branch or "(detached)"
+            try:
+                summary = reviewer(
+                    worktree=wt.path, branch=branch, main_wt=self.main_wt, default=default,
+                    pr=prs.get(wt.branch or ""), created=created, now=self.now,
+                )
+            except Exception as e:  # a failed review shouldn't stop the rest
+                summary = f"couldn't review: {e}"
+            age = format_duration(self.now - created)
+            out.append(Outcome(REVIEW, WORKTREE, branch, f"{wt.path}; created {age} ago\n{summary.strip()}"))
+        return out
+
+    def _unpushed_commits(self, br: str, pr: PR) -> str:
+        """A reason to keep the local side, if the branch has commits the PR
+        doesn't have (for a merged PR: commits that weren't merged)."""
         tip = _out(["git", "rev-parse", f"refs/heads/{br}"], self.main_wt)
         if tip == pr.head_oid:
             return ""
         if _run(["git", "cat-file", "-e", f"{pr.head_oid}^{{commit}}"], self.main_wt).returncode:
-            # Someone else added commits before the merge; GitHub keeps them under the PR's ref.
-            remote = _out(["git", "config", f"branch.{br}.remote"], self.main_wt) or "origin"
+            # Commits someone else pushed to the PR; GitHub keeps them under the PR's ref.
+            remote, _ = self._remote_of(br)
             _run(["git", "fetch", "--quiet", remote, f"refs/pull/{pr.number}/head"], self.main_wt)
         if tip and _run(["git", "merge-base", "--is-ancestor", tip, pr.head_oid], self.main_wt).returncode == 0:
             return ""
-        return f"has commits that aren't in merged PR #{pr.number}"
+        if pr.state == "MERGED":
+            return f"has commits that aren't in merged PR #{pr.number}"
+        return f"has commits that were never pushed to PR #{pr.number}"
 
     def _worktree_blocker(self, wt: Worktree) -> str:
         if wt.locked:

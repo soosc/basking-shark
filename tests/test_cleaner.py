@@ -195,7 +195,7 @@ def test_leaves_remote_branch_that_moved(sandbox):
 
     out = run(sandbox)
 
-    assert out[(REMOTE, "moved")].status == SKIP and "pushed after the merge" in out[(REMOTE, "moved")].detail
+    assert out[(REMOTE, "moved")].status == SKIP and "pushed after PR #1" in out[(REMOTE, "moved")].detail
     assert out[(LOCAL, "moved")].status == DELETED
     assert not wt.exists() and "moved" in sandbox.remote_branches()
 

@@ -103,6 +103,23 @@ class Sandbox:
         self.prs[branch] = {"number": number, "state": "MERGED", "headRefOid": oid, "mergedAt": merged_at}
         self.save()
 
+    def closed(self, branch: str, closed_at: str, number: int = 1, oid: str | None = None) -> None:
+        oid = oid or git("rev-parse", f"refs/heads/{branch}", cwd=self.repo)
+        self.prs[branch] = {"number": number, "state": "CLOSED", "headRefOid": oid, "title": f"try {branch}",
+                            "mergedAt": None, "closedAt": closed_at}
+        self.save()
+
+    def opened(self, branch: str, number: int = 1) -> None:
+        oid = git("rev-parse", f"refs/heads/{branch}", cwd=self.repo)
+        self.prs[branch] = {"number": number, "state": "OPEN", "headRefOid": oid, "mergedAt": None, "closedAt": None}
+        self.save()
+
+    def age_worktree(self, path: Path, days: float) -> None:
+        """Make the worktree look like it was added days ago."""
+        gitdir = Path(git("rev-parse", "--absolute-git-dir", cwd=path))
+        t = (gitdir / "commondir").stat().st_mtime - days * 86400
+        os.utime(gitdir / "commondir", (t, t))
+
     def gh_calls(self) -> int:
         calls = self.root / "prs.json.calls"
         return len(calls.read_text().splitlines()) if calls.exists() else 0
